@@ -45,6 +45,9 @@ CHAIN_GLOB = os.environ.get("SCS_CHAIN_GLOB", "model-chain-*")
 MODEL_ID = os.environ.get("SCS_EMBED_MODEL", "embeddinggemma-300m-npu-chain-fp32head")
 PROVIDER = os.environ.get("SCS_NPU_PROVIDER", "VitisAI")
 DIMS = 768
+# Потолок тела запроса: батч эмбеддингов — это текст, мегабайта хватает
+# с запасом, а без потолка один запрос занимает поток на всё время чтения.
+MAX_BODY_BYTES = 1 << 20
 # Длина последовательности вкомпилирована в граф: NPU не любит динамические
 # шейпы, под каждую длину компилируется свой набор сессий. Всё, что длиннее,
 # обрезается и честно помечается truncated.
@@ -257,8 +260,21 @@ class Handler(BaseHTTPRequestHandler):
             self._send(404, {"error": "нет такого маршрута"})
             return
         try:
-            length = int(self.headers.get("content-length", "0"))
+            # content-length приходит снаружи, поэтому проверяется до read():
+            # при -1 read() читает до EOF и клиент бесплатно занимает поток
+            # ThreadingHTTPServer, пока держит соединение открытым.
+            try:
+                length = int(self.headers.get("content-length", "0"))
+            except ValueError:
+                self._send(400, {"error": "некорректный content-length"})
+                return
+            if not 0 <= length <= MAX_BODY_BYTES:
+                self._send(413, {"error": f"тело больше {MAX_BODY_BYTES} байт"})
+                return
             body = json.loads(self.rfile.read(length) or b"{}")
+            if not isinstance(body, dict):
+                self._send(400, {"error": "тело запроса должно быть объектом"})
+                return
             inputs = body.get("inputs")
             if not isinstance(inputs, list) or not all(isinstance(s, str) for s in inputs):
                 self._send(400, {"error": "inputs должен быть массивом строк"})
