@@ -62,6 +62,26 @@ export function record(
   error?: unknown,
 ): void {
   if (!ENABLED) return
+  // Всё, включая подготовку значений и получение пула, — внутри try.
+  // db() читает и валидирует конфиг и может бросить синхронно; без этого
+  // обёртки исключение журнала вылетало бы вместо готового ответа
+  // инструмента, а в ветке ошибки — подменяло бы исходную.
+  try {
+    insert(tool, args, client, started, ms, outcome, error)
+  } catch (err) {
+    warn(err)
+  }
+}
+
+function insert(
+  tool: string,
+  args: Record<string, unknown>,
+  client: Client,
+  started: { seq: number; startedAt: Date },
+  ms: number,
+  outcome: CallOutcome,
+  error?: unknown,
+): void {
   const sql = `INSERT INTO mcp_calls
       (session, seq, ts, client, client_ver, tool, repo, args, ms, results, top_score, ok, error)
     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`
@@ -81,15 +101,14 @@ export function record(
     error ? String(error instanceof Error ? error.message : error).slice(0, 500) : null,
   ]
   // Намеренно без await: инструмент уже посчитал ответ, и ждать вставку незачем.
-  db()
-    .query(sql, values)
-    .catch((err) => {
-      // Один раз на процесс: иначе сломанная база превратит stderr в поток.
-      if (!warned) {
-        warned = true
-        console.error('[scs-mcp] журнал использования недоступен:', err.message)
-      }
-    })
+  db().query(sql, values).catch(warn)
 }
 
 let warned = false
+
+/** Один раз на процесс: иначе сломанная база превратит stderr в поток. */
+function warn(err: unknown): void {
+  if (warned) return
+  warned = true
+  console.error('[scs-mcp] журнал использования недоступен:', err instanceof Error ? err.message : err)
+}

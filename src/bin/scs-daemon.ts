@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { loadConfig } from '../config.js'
+import { Embedder } from '../embed/client.js'
 import { watchRepo, type RepoWatcher } from '../indexer/watch.js'
 import { closeDb } from '../store/pool.js'
 
@@ -29,16 +30,16 @@ function stamp(): string {
  */
 async function waitForEmbedder(url: string, log: (m: string) => void): Promise<boolean> {
   const deadline = Date.now() + 10 * 60_000
+  // Готовность определяется тем же кодом, что и рабочий путь: Embedder.health()
+  // требует корректный JSON с backend, model и dims. Проверка одного лишь
+  // статуса 200 пропустила бы полуподнятый сервис, и watchRepo упал бы уже на
+  // получении модели — то есть ожидание отработало бы вхолостую.
+  const embedder = new Embedder()
   let announced = false
   while (Date.now() < deadline) {
-    try {
-      const res = await fetch(`${url}/health`, { signal: AbortSignal.timeout(5_000) })
-      if (res.ok) {
-        if (announced) log('эмбеддер поднялся, продолжаю')
-        return true
-      }
-    } catch {
-      // Недоступен — это ожидаемое состояние на старте, а не ошибка.
+    if (await embedder.health()) {
+      if (announced) log('эмбеддер поднялся, продолжаю')
+      return true
     }
     if (!announced) {
       announced = true

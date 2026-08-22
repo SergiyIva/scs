@@ -442,9 +442,11 @@ program
   .description('удалить чанки, на которые никто не ссылается, и старые записи журнала MCP')
   .option('--usage-days <n>', 'сколько дней журнала MCP хранить', '180')
   .action(async (opts: { usageDays: string }) => {
-    console.log(`Удалено осиротевших чанков: ${await gc()}`)
+    // Разбор аргументов — до первого удаления: иначе опечатка в --usage-days
+    // вычищает чанки и падает, а команда выглядит несработавшей.
     const days = Number(opts.usageDays)
     if (!Number.isFinite(days) || days <= 0) throw new Error('--usage-days должен быть положительным числом')
+    console.log(`Удалено осиротевших чанков: ${await gc()}`)
     console.log(`Удалено записей журнала MCP старше ${days} дн.: ${await pruneUsage(days)}`)
   })
 
