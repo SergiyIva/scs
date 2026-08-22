@@ -48,6 +48,7 @@ DIMS = 768
 # Потолок тела запроса: батч эмбеддингов — это текст, мегабайта хватает
 # с запасом, а без потолка один запрос занимает поток на всё время чтения.
 MAX_BODY_BYTES = 1 << 20
+MAX_INPUTS = int(os.environ.get("SCS_EMBED_MAX_INPUTS", "512"))
 # Длина последовательности вкомпилирована в граф: NPU не любит динамические
 # шейпы, под каждую длину компилируется свой набор сессий. Всё, что длиннее,
 # обрезается и честно помечается truncated.
@@ -278,6 +279,13 @@ class Handler(BaseHTTPRequestHandler):
             inputs = body.get("inputs")
             if not isinstance(inputs, list) or not all(isinstance(s, str) for s in inputs):
                 self._send(400, {"error": "inputs должен быть массивом строк"})
+                return
+            # Мегабайта тела хватает на ~250 тысяч пустых строк, и каждая —
+            # законный вход: матрица float32 под ответ заняла бы 732 МБ ещё
+            # до tolist() и сериализации. Индексатор шлёт батчами по 64
+            # (embed.batchSize), так что потолок в 512 — восьмикратный запас.
+            if len(inputs) > MAX_INPUTS:
+                self._send(413, {"error": f"больше {MAX_INPUTS} входов за раз"})
                 return
             if body.get("dims") not in (None, DIMS):
                 self._send(400, {"error": f"эта модель отдаёт {DIMS} измерений"})
