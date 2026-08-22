@@ -62,13 +62,15 @@ MODEL_ID_FULL = f"{MODEL_ID}+ws" if COLLAPSE_WS else MODEL_ID
 def providers() -> list:
     """Vitis AI EP сам решает, какие узлы графа уйдут на NPU."""
     if PROVIDER.lower() == "vitisai":
-        return [
-            (
-                "VitisAIExecutionProvider",
-                {"config_file": os.environ.get("SCS_VITIS_CONFIG", "vaip_config.json")},
-            ),
-            "CPUExecutionProvider",
-        ]
+        # Ryzen AI 1.8 на Linux берёт свою конфигурацию сам: их же quicktest.py
+        # передаёт пустой словарь опций. Прежнее умолчание "vaip_config.json"
+        # было относительным путём, то есть зависело от рабочего каталога и
+        # молча не находилось. Явный путь оставлен только как аварийный рычаг.
+        options: dict = {}
+        config = os.environ.get("SCS_VITIS_CONFIG")
+        if config:
+            options["config_file"] = config
+        return [("VitisAIExecutionProvider", options), "CPUExecutionProvider"]
     return ["CPUExecutionProvider"]
 
 
