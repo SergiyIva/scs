@@ -16,7 +16,20 @@ import { db } from '../store/pool.js'
 
 /** Одна сессия = один процесс MCP-сервера: по ней видно последовательность вызовов. */
 const session = randomUUID()
-let seq = 0
+let counter = 0
+
+/**
+ * Номер и время берутся в НАЧАЛЕ вызова, а не в конце.
+ *
+ * Иначе при перекрывающихся вызовах порядок в журнале — это порядок
+ * завершения, и оконные функции отчёта (`ORDER BY seq`) считают уточнением
+ * то, что уточнением не было: быстрый второй поиск «обгонит» медленный
+ * первый. Логирование при этом молчит, а метрика эффективности врёт.
+ */
+export function begin(): { seq: number; startedAt: Date } {
+  counter += 1
+  return { seq: counter, startedAt: new Date() }
+}
 
 export interface CallOutcome {
   repo?: string
@@ -29,21 +42,33 @@ export interface Client {
   version?: string
 }
 
+/**
+ * Журнал можно выключить: `SCS_MCP_LOG=off`.
+ *
+ * Он хранит текст запросов — в них описывают внутреннюю логику своими словами.
+ * Для локального индекса это ровно то, ради чего журнал и заведён, но если
+ * сервер поднимают там, где такие описания хранить нельзя, выключатель должен
+ * быть, и он должен быть один и явный.
+ */
+const ENABLED = (process.env.SCS_MCP_LOG ?? 'on') !== 'off'
+
 export function record(
   tool: string,
   args: Record<string, unknown>,
   client: Client,
+  started: { seq: number; startedAt: Date },
   ms: number,
   outcome: CallOutcome,
   error?: unknown,
 ): void {
-  seq += 1
+  if (!ENABLED) return
   const sql = `INSERT INTO mcp_calls
-      (session, seq, client, client_ver, tool, repo, args, ms, results, top_score, ok, error)
-    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`
+      (session, seq, ts, client, client_ver, tool, repo, args, ms, results, top_score, ok, error)
+    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`
   const values = [
     session,
-    seq,
+    started.seq,
+    started.startedAt,
     client.name ?? null,
     client.version ?? null,
     tool,

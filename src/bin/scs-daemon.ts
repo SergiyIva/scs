@@ -62,7 +62,15 @@ async function main(): Promise<void> {
   const watchers: RepoWatcher[] = []
   const log = (msg: string) => console.log(`${stamp()}  ${msg}`)
 
-  await waitForEmbedder(cfg.embed.url, log)
+  if (!(await waitForEmbedder(cfg.embed.url, log))) {
+    // Не молчим и не делаем вид, что можем работать: watchRepo первым делом
+    // спросит модель у эмбеддера и упадёт. Выходим с ошибкой — перезапуск
+    // systemd даст ещё десять минут ожидания, и так до победы.
+    console.error(`Эмбеддер ${cfg.embed.url} не поднялся за 10 минут — выхожу, systemd перезапустит.`)
+    process.exitCode = 1
+    return
+  }
+
 
   for (const repo of repos) {
     try {

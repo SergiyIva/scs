@@ -9,7 +9,7 @@ import { status } from '../store/schema.js'
 import { db } from '../store/pool.js'
 import { formatHits } from './format.js'
 import { renderRepoMap, type DirRow } from './repomap.js'
-import { record, type CallOutcome } from './usage.js'
+import { begin, record, type CallOutcome } from './usage.js'
 
 /**
  * MCP-сервер поверх индекса. Транспорт — stdio, поэтому сетевого surface нет вовсе.
@@ -45,15 +45,18 @@ function tracked<A extends Record<string, unknown>, R>(
   fn: (args: A, out: CallOutcome) => Promise<R>,
 ): (args: A) => Promise<R> {
   return async (args: A) => {
-    const started = performance.now()
+    // Номер и время — до await: при перекрывающихся вызовах иначе получится
+    // порядок завершения, а отчёт по нему считает уточнения и follow-through.
+    const started = begin()
+    const t0 = performance.now()
     const out: CallOutcome = {}
     const client = server.server.getClientVersion() ?? {}
     try {
       const result = await fn(args, out)
-      record(tool, args, client, performance.now() - started, out)
+      record(tool, args, client, started, performance.now() - t0, out)
       return result
     } catch (err) {
-      record(tool, args, client, performance.now() - started, out, err)
+      record(tool, args, client, started, performance.now() - t0, out, err)
       throw err
     }
   }

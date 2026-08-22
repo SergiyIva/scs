@@ -79,16 +79,22 @@ export async function usageReport(days: number): Promise<UsageReport> {
   )
 
   // Уточнение: следующий вызов в той же сессии — снова поиск, в пределах двух
-  // минут. Пара search_code → search_code, а не любые два поиска подряд.
+  // минут, и запрос ДРУГОЙ. Дословный повтор — это ретрай клиента после сбоя
+  // или таймаута, и считать его уточнением значит завышать метрику ровно там,
+  // где она должна была бы забить тревогу.
   const [refine] = await q<{ rate: number | null }>(
     `WITH pairs AS (
        SELECT tool,
-              lead(tool) OVER w AS next_tool,
-              lead(ts)   OVER w - ts AS gap
+              args->>'query'                   AS query,
+              lead(tool)             OVER w    AS next_tool,
+              lead(args->>'query')   OVER w    AS next_query,
+              lead(ts)               OVER w - ts AS gap
          FROM mcp_calls WHERE ts > ${since}
         WINDOW w AS (PARTITION BY session ORDER BY seq)
      )
-     SELECT avg((next_tool = 'search_code' AND gap < interval '2 minutes')::int)::float8 AS rate
+     SELECT avg((next_tool = 'search_code'
+                 AND gap < interval '2 minutes'
+                 AND next_query IS DISTINCT FROM query)::int)::float8 AS rate
        FROM pairs WHERE tool = 'search_code'`,
   )
 
@@ -132,4 +138,21 @@ export async function usageReport(days: number): Promise<UsageReport> {
     followThroughRate: follow?.rate ?? null,
     worstQueries,
   }
+}
+
+
+/**
+ * Срок хранения журнала.
+ *
+ * Журнал хранит текст запросов и растёт бесконечно, а ценность у старых
+ * записей падает быстро: доработку планируют по последним неделям, а не по
+ * прошлогодним. Поэтому чистка — часть `scs gc`, а не отдельный ритуал,
+ * который забудут выполнить.
+ */
+export async function pruneUsage(days: number): Promise<number> {
+  const { rowCount } = await db().query(
+    `DELETE FROM mcp_calls WHERE ts < now() - ($1 || ' days')::interval`,
+    [String(days)],
+  )
+  return rowCount ?? 0
 }

@@ -10,7 +10,7 @@ import { loadConfig, configPath, findRepo } from '../config.js'
 import { indexRepo } from '../indexer/scan.js'
 import { search, findSimilar, type SearchMode } from '../store/search.js'
 import { gc } from '../store/chunks.js'
-import { usageReport } from '../store/usage.js'
+import { usageReport, pruneUsage } from '../store/usage.js'
 import { formatHits } from '../mcp/format.js'
 import { evaluate, formatResults, loadGolden } from '../eval/run.js'
 import { measureDepth, formatDepth } from '../eval/depth.js'
@@ -439,9 +439,13 @@ program
 
 program
   .command('gc')
-  .description('удалить чанки, на которые никто не ссылается')
-  .action(async () => {
+  .description('удалить чанки, на которые никто не ссылается, и старые записи журнала MCP')
+  .option('--usage-days <n>', 'сколько дней журнала MCP хранить', '180')
+  .action(async (opts: { usageDays: string }) => {
     console.log(`Удалено осиротевших чанков: ${await gc()}`)
+    const days = Number(opts.usageDays)
+    if (!Number.isFinite(days) || days <= 0) throw new Error('--usage-days должен быть положительным числом')
+    console.log(`Удалено записей журнала MCP старше ${days} дн.: ${await pruneUsage(days)}`)
   })
 
 async function main() {
