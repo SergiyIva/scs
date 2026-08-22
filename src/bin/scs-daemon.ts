@@ -18,6 +18,37 @@ function stamp(): string {
   return new Date().toISOString().replace('T', ' ').slice(0, 19)
 }
 
+/**
+ * Ждёт эмбеддер перед стартом слежения.
+ *
+ * Без этого демон умирал от чужого перезапуска: `watchRepo` первым делом
+ * спрашивает у эмбеддера идентификатор модели, и пока тот поднимается (а на
+ * NPU это десятки секунд), все репозитории падают с «fetch failed». Дальше
+ * systemd делал пять попыток по пять секунд и сдавался насовсем — индекс
+ * тихо переставал обновляться, причём в момент, когда чинили что-то другое.
+ */
+async function waitForEmbedder(url: string, log: (m: string) => void): Promise<boolean> {
+  const deadline = Date.now() + 10 * 60_000
+  let announced = false
+  while (Date.now() < deadline) {
+    try {
+      const res = await fetch(`${url}/health`, { signal: AbortSignal.timeout(5_000) })
+      if (res.ok) {
+        if (announced) log('эмбеддер поднялся, продолжаю')
+        return true
+      }
+    } catch {
+      // Недоступен — это ожидаемое состояние на старте, а не ошибка.
+    }
+    if (!announced) {
+      announced = true
+      log(`эмбеддер ${url} недоступен, жду его до 10 минут`)
+    }
+    await new Promise((r) => setTimeout(r, 5_000))
+  }
+  return false
+}
+
 async function main(): Promise<void> {
   const cfg = loadConfig()
   const repos = cfg.repos.filter((r) => r.watch)
@@ -30,6 +61,8 @@ async function main(): Promise<void> {
 
   const watchers: RepoWatcher[] = []
   const log = (msg: string) => console.log(`${stamp()}  ${msg}`)
+
+  await waitForEmbedder(cfg.embed.url, log)
 
   for (const repo of repos) {
     try {

@@ -9,6 +9,7 @@ import { status } from '../store/schema.js'
 import { db } from '../store/pool.js'
 import { formatHits } from './format.js'
 import { renderRepoMap, type DirRow } from './repomap.js'
+import { record, type CallOutcome } from './usage.js'
 
 /**
  * MCP-сервер поверх индекса. Транспорт — stdio, поэтому сетевого surface нет вовсе.
@@ -24,6 +25,38 @@ const defaultRepo = process.env.SCS_REPO ?? cfg.repos[0]?.name ?? ''
 
 function text(s: string) {
   return { content: [{ type: 'text' as const, text: s }] }
+}
+
+/**
+ * Обёртка, которая пишет вызов в журнал использования.
+ *
+ * Инструменты оборачиваются все, а не только поиск: половина вопроса «как
+ * агенты пользуются MCP» — это соотношение между ними. Например, expand_context
+ * сразу после search_code означает, что выдача пригодилась, а повторный
+ * search_code с другим запросом — что нет.
+ *
+ * Обработчику передаётся `out`, куда он кладёт то, что знает только он:
+ * сколько нашлось и какова близость лучшего. Ошибка журнала не должна ронять
+ * инструмент, поэтому record гасит свои исключения сам.
+ */
+function tracked<A extends Record<string, unknown>, R>(
+  server: McpServer,
+  tool: string,
+  fn: (args: A, out: CallOutcome) => Promise<R>,
+): (args: A) => Promise<R> {
+  return async (args: A) => {
+    const started = performance.now()
+    const out: CallOutcome = {}
+    const client = server.server.getClientVersion() ?? {}
+    try {
+      const result = await fn(args, out)
+      record(tool, args, client, performance.now() - started, out)
+      return result
+    } catch (err) {
+      record(tool, args, client, performance.now() - started, out, err)
+      throw err
+    }
+  }
 }
 
 export function buildServer(): McpServer {
@@ -83,7 +116,8 @@ export function buildServer(): McpServer {
           ),
       },
     },
-    async ({ query, k, repo, path_glob, lang, mode, include_history }) => {
+    tracked(server, 'search_code', async ({ query, k, repo, path_glob, lang, mode, include_history }, out) => {
+      out.repo = repo ?? defaultRepo
       const hits = await search({
         repo: repo ?? defaultRepo,
         query,
@@ -93,8 +127,10 @@ export function buildServer(): McpServer {
         lang,
         includeDeleted: include_history,
       })
+      out.results = hits.length
+      out.topScore = hits[0]?.sim ?? undefined
       return text(formatHits(hits, cfg.search.tokenBudget))
-    },
+    }),
   )
 
   server.registerTool(
@@ -126,7 +162,8 @@ export function buildServer(): McpServer {
           ),
       },
     },
-    async ({ path, line, k, repo, exclude_same_file, include_history }) => {
+    tracked(server, 'find_similar_code', async ({ path, line, k, repo, exclude_same_file, include_history }, out) => {
+      out.repo = repo ?? defaultRepo
       const hits = await findSimilar(
         repo ?? defaultRepo,
         path,
@@ -135,8 +172,10 @@ export function buildServer(): McpServer {
         exclude_same_file ?? true,
         include_history ?? cfg.search.includeDeleted,
       )
+      out.results = hits.length
+      out.topScore = hits[0]?.sim ?? undefined
       return text(formatHits(hits, cfg.search.tokenBudget))
-    },
+    }),
   )
 
   server.registerTool(
@@ -156,7 +195,8 @@ export function buildServer(): McpServer {
         repo: z.string().optional(),
       },
     },
-    async ({ path, start_line, end_line, before, after, repo }) => {
+    tracked(server, 'expand_context', async ({ path, start_line, end_line, before, after, repo }, out) => {
+      out.repo = repo ?? defaultRepo
       const r = findRepo(cfg, repo ?? defaultRepo)
       const src = await readFile(join(r.path, path), 'utf8')
       const lines = src.split('\n')
@@ -174,8 +214,9 @@ export function buildServer(): McpServer {
         })
         .join('\n')
 
+      out.results = to - from + 1
       return text(`${path}:${from}-${to}  (искомое помечено «>»)\n${body}`)
-    },
+    }),
   )
 
   server.registerTool(
@@ -200,7 +241,8 @@ export function buildServer(): McpServer {
           .describe('Бюджет ответа в токенах, по умолчанию 4000'),
       },
     },
-    async ({ repo, path_prefix, depth, max_tokens }) => {
+    tracked(server, 'repo_map', async ({ repo, path_prefix, depth, max_tokens }, out) => {
+      out.repo = repo ?? defaultRepo
       const d = depth ?? 2
       const { rows } = await db().query<DirRow>(
         `SELECT array_to_string((string_to_array(l.path, '/'))[1:$3], '/') AS dir,
@@ -221,8 +263,9 @@ export function buildServer(): McpServer {
       )
 
       const normalized = rows.map((r) => ({ ...r, symbols: r.symbols ?? [] }))
+      out.results = normalized.length
       return text(renderRepoMap(normalized, max_tokens ?? cfg.search.tokenBudget))
-    },
+    }),
   )
 
   server.registerTool(
@@ -236,8 +279,9 @@ export function buildServer(): McpServer {
         'граница свежести: изменения после этого момента поиск ещё не видит.',
       inputSchema: {},
     },
-    async () => {
+    tracked(server, 'index_status', async (_args, out) => {
       const s = await status()
+      out.results = s.repos.length
       const when = (d: Date | null) => d?.toISOString().replace('T', ' ').slice(0, 19) ?? 'никогда'
       const lines = s.repos.map(
         (r) =>
@@ -258,7 +302,7 @@ export function buildServer(): McpServer {
           ...lines,
         ].join('\n'),
       )
-    },
+    }),
   )
 
   return server
