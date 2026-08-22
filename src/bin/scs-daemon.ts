@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { loadConfig } from '../config.js'
+import { loadConfig, VECTOR_DIMS } from '../config.js'
 import { Embedder } from '../embed/client.js'
 import { watchRepo, type RepoWatcher } from '../indexer/watch.js'
 import { closeDb } from '../store/pool.js'
@@ -28,7 +28,7 @@ function stamp(): string {
  * systemd делал пять попыток по пять секунд и сдавался насовсем — индекс
  * тихо переставал обновляться, причём в момент, когда чинили что-то другое.
  */
-async function waitForEmbedder(url: string, log: (m: string) => void): Promise<boolean> {
+async function waitForEmbedder(url: string, log: (m: string) => void): Promise<'ok' | 'timeout' | 'mismatch'> {
   const deadline = Date.now() + 10 * 60_000
   // Готовность определяется тем же кодом, что и рабочий путь: Embedder.health()
   // требует корректный JSON с backend, model и dims. Проверка одного лишь
@@ -37,9 +37,22 @@ async function waitForEmbedder(url: string, log: (m: string) => void): Promise<b
   const embedder = new Embedder()
   let announced = false
   while (Date.now() < deadline) {
-    if (await embedder.health()) {
+    const health = await embedder.health()
+    if (health) {
+      // Размерность сверяется здесь же. health() принимает любое число, а
+      // model() чужую размерность отвергает — то есть готовность прошла бы,
+      // а первый же watchRepo упал. И ждать в этом случае нечего: несовпадение
+      // размерности это не «сервис ещё поднимается», а другая модель за тем же
+      // адресом, само оно не исправится.
+      if (health.dims !== VECTOR_DIMS) {
+        console.error(
+          `Эмбеддер ${url} отдаёт ${health.dims} измерений, а схема БД рассчитана на ${VECTOR_DIMS}. ` +
+            'Это другая модель, а не незапустившийся сервис — ожидание не поможет.',
+        )
+        return 'mismatch'
+      }
       if (announced) log('эмбеддер поднялся, продолжаю')
-      return true
+      return 'ok'
     }
     if (!announced) {
       announced = true
@@ -47,7 +60,7 @@ async function waitForEmbedder(url: string, log: (m: string) => void): Promise<b
     }
     await new Promise((r) => setTimeout(r, 5_000))
   }
-  return false
+  return 'timeout'
 }
 
 async function main(): Promise<void> {
@@ -63,11 +76,15 @@ async function main(): Promise<void> {
   const watchers: RepoWatcher[] = []
   const log = (msg: string) => console.log(`${stamp()}  ${msg}`)
 
-  if (!(await waitForEmbedder(cfg.embed.url, log))) {
-    // Не молчим и не делаем вид, что можем работать: watchRepo первым делом
-    // спросит модель у эмбеддера и упадёт. Выходим с ошибкой — перезапуск
-    // systemd даст ещё десять минут ожидания, и так до победы.
+  // Не молчим и не делаем вид, что можем работать: watchRepo первым делом
+  // спросит модель у эмбеддера и упадёт. Причину различаем — при тайм-ауте
+  // перезапуск даст ещё десять минут ожидания и рано или поздно поможет,
+  // при несовпадении размерности не поможет никогда.
+  const ready = await waitForEmbedder(cfg.embed.url, log)
+  if (ready === 'timeout') {
     console.error(`Эмбеддер ${cfg.embed.url} не поднялся за 10 минут — выхожу, systemd перезапустит.`)
+  }
+  if (ready !== 'ok') {
     process.exitCode = 1
     return
   }
