@@ -35,6 +35,10 @@ MODEL_DIR = os.environ.get("SCS_NPU_MODEL_DIR", "./model")
 MODEL_ID = os.environ.get("SCS_EMBED_MODEL", "embeddinggemma-300m-npu")
 PROVIDER = os.environ.get("SCS_NPU_PROVIDER", "CPU")
 DIMS = 768
+# Потолок тела запроса: батч эмбеддингов — это текст, мегабайта хватает
+# с запасом, а без потолка один запрос занимает поток на всё время чтения.
+MAX_BODY_BYTES = 1 << 20
+MAX_INPUTS = int(os.environ.get("SCS_EMBED_MAX_INPUTS", "512"))
 MAX_TOKENS = 2048
 BATCH = int(os.environ.get("SCS_NPU_BATCH", "32"))
 
@@ -62,13 +66,15 @@ MODEL_ID_FULL = f"{MODEL_ID}+ws" if COLLAPSE_WS else MODEL_ID
 def providers() -> list:
     """Vitis AI EP сам решает, какие узлы графа уйдут на NPU."""
     if PROVIDER.lower() == "vitisai":
-        return [
-            (
-                "VitisAIExecutionProvider",
-                {"config_file": os.environ.get("SCS_VITIS_CONFIG", "vaip_config.json")},
-            ),
-            "CPUExecutionProvider",
-        ]
+        # Ryzen AI 1.8 на Linux берёт свою конфигурацию сам: их же quicktest.py
+        # передаёт пустой словарь опций. Прежнее умолчание "vaip_config.json"
+        # было относительным путём, то есть зависело от рабочего каталога и
+        # молча не находилось. Явный путь оставлен только как аварийный рычаг.
+        options: dict = {}
+        config = os.environ.get("SCS_VITIS_CONFIG")
+        if config:
+            options["config_file"] = config
+        return [("VitisAIExecutionProvider", options), "CPUExecutionProvider"]
     return ["CPUExecutionProvider"]
 
 
@@ -220,11 +226,31 @@ class Handler(BaseHTTPRequestHandler):
             self._send(404, {"error": "нет такого маршрута"})
             return
         try:
-            length = int(self.headers.get("content-length", "0"))
+            # content-length приходит снаружи, поэтому проверяется до read():
+            # при -1 read() читает до EOF и клиент бесплатно занимает поток
+            # ThreadingHTTPServer, пока держит соединение открытым.
+            try:
+                length = int(self.headers.get("content-length", "0"))
+            except ValueError:
+                self._send(400, {"error": "некорректный content-length"})
+                return
+            if not 0 <= length <= MAX_BODY_BYTES:
+                self._send(413, {"error": f"тело больше {MAX_BODY_BYTES} байт"})
+                return
             body = json.loads(self.rfile.read(length) or b"{}")
+            if not isinstance(body, dict):
+                self._send(400, {"error": "тело запроса должно быть объектом"})
+                return
             inputs = body.get("inputs")
             if not isinstance(inputs, list) or not all(isinstance(s, str) for s in inputs):
                 self._send(400, {"error": "inputs должен быть массивом строк"})
+                return
+            # Мегабайта тела хватает на ~250 тысяч пустых строк, и каждая —
+            # законный вход: матрица float32 под ответ заняла бы 732 МБ ещё
+            # до tolist() и сериализации. Индексатор шлёт батчами по 64
+            # (embed.batchSize), так что потолок в 512 — восьмикратный запас.
+            if len(inputs) > MAX_INPUTS:
+                self._send(413, {"error": f"больше {MAX_INPUTS} входов за раз"})
                 return
             if body.get("dims") not in (None, DIMS):
                 self._send(400, {"error": f"эта модель отдаёт {DIMS} измерений"})

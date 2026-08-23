@@ -14,3 +14,5 @@ yarn-error.log*
 .venv-cuda/
 services/embed-npu/model/
 .idea/
+services/embed-npu/model-*/
+services/embed-npu/.venv/
