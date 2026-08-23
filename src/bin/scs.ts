@@ -10,6 +10,7 @@ import { loadConfig, configPath, findRepo } from '../config.js'
 import { indexRepo } from '../indexer/scan.js'
 import { search, findSimilar, type SearchMode } from '../store/search.js'
 import { gc } from '../store/chunks.js'
+import { usageReport, pruneUsage } from '../store/usage.js'
 import { formatHits } from '../mcp/format.js'
 import { evaluate, formatResults, loadGolden } from '../eval/run.js'
 import { measureDepth, formatDepth } from '../eval/depth.js'
@@ -377,10 +378,76 @@ program
   })
 
 program
+  .command('usage')
+  .description('как агенты пользуются MCP: частота, попадание, уточнения')
+  .option('--days <n>', 'за сколько последних дней', '14')
+  .option('--json', 'выдать отчёт как JSON')
+  .action(async (opts: { days: string; json?: boolean }) => {
+    const days = Number(opts.days)
+    if (!Number.isFinite(days) || days <= 0) throw new Error('--days должен быть положительным числом')
+    const r = await usageReport(days)
+
+    if (opts.json) {
+      console.log(JSON.stringify(r, null, 2))
+      return
+    }
+    if (!r.total) {
+      console.log(
+        `За последние ${days} дн. обращений к MCP не было.\n` +
+          'Если агенты работают — проверьте, что сервер подключён: claude mcp list',
+      )
+      return
+    }
+
+    const pct = (x: number | null) => (x === null ? '—' : `${(x * 100).toFixed(0)}%`)
+    console.log(`Обращений к MCP за ${days} дн.: ${r.total} (с ${r.since.toISOString().slice(0, 16).replace('T', ' ')})\n`)
+
+    console.log('инструмент          вызовов   p50    p95   пусто  медиана топа  ошибок')
+    for (const t of r.byTool) {
+      console.log(
+        `${t.tool.padEnd(18)} ${String(t.calls).padStart(7)} ${String(t.p50ms).padStart(5)}мс ` +
+          `${String(t.p95ms).padStart(5)}мс ${pct(t.calls ? t.empty / t.calls : null).padStart(6)} ` +
+          `${(t.medianTop === null ? '—' : t.medianTop.toFixed(3)).padStart(13)} ${String(t.errors).padStart(7)}`,
+      )
+    }
+
+    console.log('\nклиент                вызовов  сессий')
+    for (const c of r.byClient) {
+      console.log(`${c.client.padEnd(20)} ${String(c.calls).padStart(8)} ${String(c.sessions).padStart(7)}`)
+    }
+
+    // Две доли, которые и говорят об эффективности. Уточнения — это не брак
+    // сам по себе, но их рост означает, что с первого запроса не попадаем.
+    console.log(`\nуточнили запрос сразу после поиска: ${pct(r.refineRate)}`)
+    console.log(`пошли по выдаче (expand/similar):   ${pct(r.followThroughRate)}`)
+
+    if (r.worstQueries.length) {
+      console.log('\nЗапросы, на которые индекс не ответил (это и есть список на доработку):')
+      for (const w of r.worstQueries.slice(0, 10)) {
+        console.log(`  ${w.ts.toISOString().slice(5, 16).replace('T', ' ')}  [${w.repo ?? '—'}]  ${w.query}`)
+      }
+    }
+
+    if (r.byDay.length > 1) {
+      const max = Math.max(...r.byDay.map((d) => d.calls))
+      console.log('\nпо дням:')
+      for (const d of r.byDay) {
+        console.log(`  ${d.day}  ${'█'.repeat(Math.max(1, Math.round((d.calls / max) * 40)))} ${d.calls}`)
+      }
+    }
+  })
+
+program
   .command('gc')
-  .description('удалить чанки, на которые никто не ссылается')
-  .action(async () => {
+  .description('удалить чанки, на которые никто не ссылается, и старые записи журнала MCP')
+  .option('--usage-days <n>', 'сколько дней журнала MCP хранить', '180')
+  .action(async (opts: { usageDays: string }) => {
+    // Разбор аргументов — до первого удаления: иначе опечатка в --usage-days
+    // вычищает чанки и падает, а команда выглядит несработавшей.
+    const days = Number(opts.usageDays)
+    if (!Number.isFinite(days) || days <= 0) throw new Error('--usage-days должен быть положительным числом')
     console.log(`Удалено осиротевших чанков: ${await gc()}`)
+    console.log(`Удалено записей журнала MCP старше ${days} дн.: ${await pruneUsage(days)}`)
   })
 
 async function main() {

@@ -684,7 +684,10 @@ camelCase / snake_case / kebab-case и **дописать** развёрнуты
 
 ## 10. MCP-сервер
 
-Транспорт stdio, `@modelcontextprotocol/sdk`. Регистрация в `.mcp.json` проекта.
+Транспорт stdio, `@modelcontextprotocol/sdk`. Регистрация на уровне пользователя
+(`claude mcp add --scope user`, `[mcp_servers]` в конфиге Codex), а не файлом в репозитории:
+индекс общий на все репозитории, и второй экземпляр сервера дал бы модели два
+одинаковых набора инструментов.
 
 ### Инструменты
 
@@ -759,17 +762,20 @@ grep там, где grep лучше.
 
 ### Регистрация
 
-```json
-{
-  "mcpServers": {
-    "code-search": {
-      "command": "node",
-      "args": ["/opt/scs/dist/bin/scs-mcp.js"],
-      "env": { "SCS_REPO": "acme-monorepo", "SCS_PG": "postgres://scs@localhost/scs" }
-    }
-  }
-}
+```bash
+claude mcp add --scope user scs -- /usr/local/bin/node /opt/scs/dist/src/bin/scs-mcp.js
 ```
+
+```toml
+# ~/.codex/config.toml
+[mcp_servers.scs]
+command = "/usr/local/bin/node"
+args = ["/opt/scs/dist/src/bin/scs-mcp.js"]
+```
+
+Путь к `node` абсолютный: агенты запускают сервер без интерактивного профиля,
+и версия из fnm или nvm в PATH такой оболочки отсутствует. `SCS_REPO` задаёт
+лишь репозиторий по умолчанию — инструменты принимают `repo` аргументом.
 
 ---
 
