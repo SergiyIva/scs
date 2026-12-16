@@ -4,7 +4,9 @@
 #   docker compose up -d && SCS_PG=postgres://scs:scs@127.0.0.1:5440/scs scs migrate
 services:
   db:
-    image: pgvector/pgvector:pg18
+    build:
+      context: ./deploy/images
+      dockerfile: postgres.Dockerfile
     container_name: scs-db
     restart: unless-stopped
     environment:
